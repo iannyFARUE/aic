@@ -431,12 +431,7 @@ def create_dataloaders():
     # Attach pad token index to config for convenience
     cfg.pad_token_id = vocab.stoi[cfg.pad_token]
 
-    collate = CaptionCollate(pad_idx=cfg.pad_token_id)
-
-    start_idx = vocab.stoi[cfg.start_token]
-    end_idx = vocab.stoi[cfg.end_token]
-
-    # Image transforms (you can make val/test deterministic)
+    # Image transforms
     train_transform = transforms.Compose([
         transforms.Resize((256, 256)),
         transforms.RandomCrop(224),
@@ -474,31 +469,33 @@ def create_dataloaders():
         max_len=cfg.max_caption_len
     )
 
-    train_loader = DataLoader(
-    train_dataset,
-    batch_size=cfg.batch_size,
-    shuffle=True,
-    num_workers=cfg.num_workers,
-    collate_fn=collate,   # <-- here
-    )
+    collate = CaptionCollate(pad_idx=cfg.pad_token_id)
 
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        num_workers=cfg.num_workers,
+        collate_fn=collate,
+    )
     val_loader = DataLoader(
         val_dataset,
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
-        collate_fn=collate,   # <-- here
+        collate_fn=collate,
     )
-
     test_loader = DataLoader(
         test_dataset,
         batch_size=cfg.batch_size,
         shuffle=False,
         num_workers=cfg.num_workers,
-        collate_fn=collate,   # <-- here
+        collate_fn=collate,
     )
 
-    return train_loader, val_loader, test_loader, vocab
+    # 🔹 Return loaders + vocab + splits for BLEU later
+    return train_loader, val_loader, test_loader, vocab, image2caps, train_pairs, val_pairs, test_pairs
+
 
 
 def train_one_epoch(encoder, decoder, criterion, optimizer, train_loader, epoch):
@@ -589,15 +586,12 @@ def validate(encoder, decoder, criterion, val_loader, epoch):
 
 @torch.no_grad()
 def generate_caption(encoder, decoder, image, vocab, max_len=20):
-    """
-    image: preprocessed image tensor (1, 3, H, W)
-    """
-    device = cfg.device
     encoder.eval()
     decoder.eval()
 
+    device = cfg.device
     image = image.to(device)
-    encoder_out = encoder(image)  # (1, L, enc_dim)
+    encoder_out = encoder(image)  # (1, L, encoder_dim)
 
     h, c = decoder.init_hidden_state(encoder_out)
     start_idx = vocab.stoi[cfg.start_token]
@@ -610,27 +604,32 @@ def generate_caption(encoder, decoder, image, vocab, max_len=20):
         word = torch.tensor([word_idx], dtype=torch.long).to(device)
         embeddings = decoder.embedding(word)  # (1, embed_dim)
 
-        context, alpha = decoder.attention(encoder_out, h)
+        context, alpha = decoder.attention(encoder_out, h)  # (1, encoder_dim)
         gate = decoder.sigmoid(decoder.f_beta(h))
-        context = gate * context
+        context = gate * context  # stays (1, encoder_dim)
 
-        lstm_input = torch.cat([embeddings, context.unsqueeze(0)], dim=1)
+        # FIX → context is already 2D, same dimension as embeddings
+        lstm_input = torch.cat([embeddings, context], dim=1)
+
         h, c = decoder.lstm_cell(lstm_input, (h, c))
-        preds = decoder.fc(h)  # (1, vocab_size)
+        preds = decoder.fc(h)
         _, next_word = preds.max(dim=1)
+
         word_idx = next_word.item()
         caption_idxs.append(word_idx)
         if word_idx == end_idx:
             break
 
-    # Convert indices to tokens
+    # Convert back to string
     words = []
     for idx in caption_idxs:
         tok = vocab.itos[idx]
         if tok in {cfg.start_token, cfg.end_token, cfg.pad_token}:
             continue
         words.append(tok)
+
     return " ".join(words)
+
 
 
 ########################################
@@ -679,6 +678,63 @@ def evaluate_bleu(encoder, decoder, test_loader, vocab, image2caps):
     bleu4 = corpus_bleu(references, hypotheses)
     return bleu4
 
+from nltk.translate.bleu_score import corpus_bleu, SmoothingFunction
+
+@torch.no_grad()
+def evaluate_bleu_on_test(encoder, decoder, vocab, image2caps, test_pairs):
+    """
+    Compute BLEU-4 on the test set using all available captions per image.
+    """
+    device = cfg.device
+    encoder.eval()
+    decoder.eval()
+
+    # Unique test image names
+    test_images = sorted(set(img_name for img_name, _ in test_pairs))
+
+    references = []  # list of list of reference token lists
+    hypotheses = []  # list of hypothesis token lists
+
+    # Use the same transform as val/test
+    transform = transforms.Compose([
+        transforms.Resize((256, 256)),
+        transforms.CenterCrop(224),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225]
+        ),
+    ])
+
+    print(f"Evaluating BLEU on {len(test_images)} test images...")
+
+    for img_name in tqdm(test_images, desc="BLEU test"):
+        img_path = os.path.join(cfg.images_dir, img_name)
+
+        # Load and preprocess image
+        pil_img = Image.open(img_path).convert("RGB")
+        img_tensor = transform(pil_img).unsqueeze(0)  # (1, 3, H, W)
+
+        # Generate hypothesis caption
+        hyp_str = generate_caption(encoder, decoder, img_tensor, vocab, max_len=20)
+        hyp_tokens = hyp_str.split()
+        hypotheses.append(hyp_tokens)
+
+        # Collect all reference captions for this image
+        ref_caps = image2caps[img_name]  # list of strings
+        ref_tokens = []
+        for cap in ref_caps:
+            toks = tokenize(clean_caption(cap))  # same tokenization as training
+            ref_tokens.append(toks)
+        references.append(ref_tokens)
+
+    # BLEU-4 with smoothing
+    smoothie = SmoothingFunction().method1
+    bleu4 = corpus_bleu(references, hypotheses, smoothing_function=smoothie)
+    print(f"Test BLEU-4: {bleu4:.4f}")
+    return bleu4
+
+
 
 ########################################
 # Step 9: Main
@@ -687,7 +743,7 @@ def evaluate_bleu(encoder, decoder, test_loader, vocab, image2caps):
 def main():
     print("Using device:", cfg.device)
 
-    train_loader, val_loader, test_loader, vocab = create_dataloaders()
+    train_loader, val_loader, test_loader, vocab, image2caps, train_pairs, val_pairs, test_pairs = create_dataloaders()
     vocab_size = len(vocab)
     print("Vocab size:", vocab_size)
 
@@ -737,7 +793,125 @@ def main():
     # Optional BLEU evaluation at the end (rough)
     # bleu4 = evaluate_bleu(encoder, decoder, test_loader, vocab, image2caps=None)
     # print("Test BLEU-4:", bleu4)
+        # After qualitative demo, run BLEU on test set
+    evaluate_bleu_on_test(encoder, decoder, vocab, image2caps, test_pairs)
 
+
+@torch.no_grad()
+def demo_captions(encoder, decoder, val_loader, vocab, num_examples=5):
+    """
+    Print a few ground-truth vs generated captions from the validation set.
+    """
+    encoder.eval()
+    decoder.eval()
+
+    device = cfg.device
+
+    # Get one batch from val_loader
+    data_iter = iter(val_loader)
+    images, captions, lengths = next(data_iter)
+
+    images = images.to(device)
+    captions = captions.to(device)
+
+    # Decode ground-truth captions (for display)
+    def decode_caption(cap_tensor):
+        tokens = []
+        for idx in cap_tensor:
+            tok = vocab.itos[idx.item()]
+            if tok in {cfg.start_token, cfg.end_token, cfg.pad_token}:
+                continue
+            tokens.append(tok)
+        return " ".join(tokens)
+
+    for i in range(min(num_examples, images.size(0))):
+        img = images[i].unsqueeze(0)  # shape: (1, 3, H, W)
+        gt_caption = decode_caption(captions[i])
+
+        pred_caption = generate_caption(encoder, decoder, img, vocab, max_len=20)
+
+        print(f"\nExample {i+1}:")
+        print("  GT :", gt_caption)
+        print("  Pred:", pred_caption)
+
+def evaluate_from_checkpoint():
+    # Rebuild loaders, vocab, and splits
+    train_loader, val_loader, test_loader, vocab, image2caps, train_pairs, val_pairs, test_pairs = create_dataloaders()
+
+    checkpoint = torch.load("best_model.pth", map_location=cfg.device)
+
+    # Restore vocab from checkpoint (overwrite)
+    vocab.itos = checkpoint["vocab"]["itos"]
+    vocab.stoi = checkpoint["vocab"]["stoi"]
+
+    # Restore config (optional)
+    saved_cfg = checkpoint["config"]
+    for k, v in saved_cfg.items():
+        setattr(cfg, k, v)
+
+    encoder = EncoderCNN(encoder_dim=cfg.encoder_dim).to(cfg.device)
+    decoder = DecoderWithAttention(
+        vocab_size=len(vocab),
+        embed_dim=cfg.embed_dim,
+        encoder_dim=cfg.encoder_dim,
+        decoder_dim=cfg.decoder_dim,
+        attention_dim=cfg.attention_dim,
+        pad_idx=vocab.stoi[cfg.pad_token],
+    ).to(cfg.device)
+
+    encoder.load_state_dict(checkpoint["encoder"])
+    decoder.load_state_dict(checkpoint["decoder"])
+
+    # Qualitative check (optional)
+    demo_captions(encoder, decoder, val_loader, vocab, num_examples=5)
+
+    # Quantitative BLEU
+    evaluate_bleu_on_test(encoder, decoder, vocab, image2caps, test_pairs)
+
+
+# if __name__ == "__main__":
+#     # main()  # comment this if you don’t want to retrain
+#     evaluate_from_checkpoint()
+
+def demo_from_checkpoint():
+    # rebuild dataloaders & vocab (must match training)
+    train_loader, val_loader, test_loader, vocab = create_dataloaders()
+
+    # load checkpoint
+    checkpoint = torch.load("best_model.pth", map_location=cfg.device)
+
+    # restore vocab from checkpoint (overwrite)
+    vocab.itos = checkpoint["vocab"]["itos"]
+    vocab.stoi = checkpoint["vocab"]["stoi"]
+
+    # restore config (optional but nice)
+    saved_cfg = checkpoint["config"]
+    for k, v in saved_cfg.items():
+        setattr(cfg, k, v)
+
+    encoder = EncoderCNN(encoder_dim=cfg.encoder_dim).to(cfg.device)
+    decoder = DecoderWithAttention(
+        vocab_size=len(vocab),
+        embed_dim=cfg.embed_dim,
+        encoder_dim=cfg.encoder_dim,
+        decoder_dim=cfg.decoder_dim,
+        attention_dim=cfg.attention_dim,
+        pad_idx=vocab.stoi[cfg.pad_token],
+    ).to(cfg.device)
+
+    encoder.load_state_dict(checkpoint["encoder"])
+    decoder.load_state_dict(checkpoint["decoder"])
+
+    demo_captions(encoder, decoder, val_loader, vocab, num_examples=5)
+
+
+# if __name__ == "__main__":
+#     # main()          # <- comment this out if you don't want to retrain
+#     demo_from_checkpoint()
+
+# if __name__ == "__main__":
+#     main()
 
 if __name__ == "__main__":
-    main()
+    # main()  # comment this if you don’t want to retrain
+    evaluate_from_checkpoint()
